@@ -1,0 +1,12 @@
+# build outputs and the JUCE clone (cloned for each build, then deleted)
+build*/
+JUCE/
+clap-juce-extensions
+staged/
+# never commit keys, secrets or binaries
+*.key
+*private*
+.DS_Store
+*.component
+*.vst3
+*.wav

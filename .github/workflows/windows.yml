@@ -1,0 +1,95 @@
+name: Windows build
+# Manual only (Actions tab or `gh workflow run windows.yml`): builds the x64 VST3 and CLAP with MSVC (static CRT), then checks
+# the VST3 with the Steinberg VST3 validator and pluginval (strictness 5, GUI tests included) and the CLAP with clap-validator.
+# Identical in every Cold Rock plugin repo (the plugin name comes from the repository name).
+on: workflow_dispatch
+jobs:
+  vst3:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      JUCE_SHA: 654bdbc7a9db0dae90849b44abe91f339e9f0768   # same JUCE master the macOS builds use
+      NAME: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch JUCE (not committed)
+        shell: bash
+        run: |
+          git init -q JUCE && cd JUCE
+          git remote add origin https://github.com/juce-framework/JUCE.git
+          git fetch -q --depth 1 origin "$JUCE_SHA" && git checkout -q FETCH_HEAD
+      - name: Fetch clap-juce-extensions (not committed; commit pinned in Shared/ColdRockBuild.cmake)
+        shell: bash
+        run: |
+          SHA=$(sed -n 's/^set(CRS_CLAP_JUCE_EXTENSIONS_SHA \([0-9a-f]*\)).*/\1/p' Shared/ColdRockBuild.cmake); echo "clap-juce-extensions $SHA"
+          git init -q clap-juce-extensions && cd clap-juce-extensions
+          git remote add origin https://github.com/free-audio/clap-juce-extensions.git
+          git fetch -q --depth 1 origin "$SHA" && git checkout -q FETCH_HEAD
+          git submodule update -q --init --recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+        with: { arch: x64 }
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - name: Build VST3 + CLAP
+        run: cmake --build build --target ${{ env.NAME }}_VST3 ${{ env.NAME }}_CLAP
+      - name: Collect + check x64 PE
+        shell: bash
+        run: |
+          B=$(find build -type d -name "$NAME.vst3" -path "*VST3*" | head -1); echo "bundle: $B"
+          mkdir -p out && cp -r "$B" out/
+          dumpbin //headers "out/$NAME.vst3/Contents/x86_64-win/$NAME.vst3" | grep -E "machine|DLL" | tee pe.txt
+          grep -q "8664 machine (x64)" pe.txt
+          dumpbin //dependents "out/$NAME.vst3/Contents/x86_64-win/$NAME.vst3" | grep -i "\.dll" | tee deps.txt
+          if grep -qiE "vcruntime|msvcp|ucrtbase" deps.txt; then echo "dynamic CRT dependency found"; exit 1; fi
+      - name: Collect + check x64 CLAP
+        shell: bash
+        run: |
+          C=$(find build -type f -name "$NAME.clap" | head -1); echo "clap: $C"
+          mkdir -p clap && cp "$C" clap/
+          dumpbin //headers "clap/$NAME.clap" | grep -E "machine|DLL" | tee clap-pe.txt
+          grep -q "8664 machine (x64)" clap-pe.txt
+          dumpbin //dependents "clap/$NAME.clap" | grep -i "\.dll" | tee clap-deps.txt
+          if grep -qiE "vcruntime|msvcp|ucrtbase" clap-deps.txt; then echo "dynamic CRT dependency found"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ env.NAME }}-vst3-win64", path: out }
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ env.NAME }}-clap-win64", path: clap }
+      - name: Build Steinberg VST3 validator
+        shell: bash
+        run: |
+          git clone -q --depth 1 https://github.com/steinbergmedia/vst3sdk.git sdk
+          cd sdk && git submodule update -q --init --depth 1 base pluginterfaces public.sdk cmake
+          cmake -S . -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_RUN_VST_VALIDATOR=OFF > ../sdk-config.txt
+          cmake --build b --target validator > ../sdk-build.txt
+      - name: Steinberg VST3 validator
+        shell: bash
+        run: |
+          VAL=$(find sdk/b -name validator.exe | head -1)
+          e=0; "$VAL" "out/$NAME.vst3" > validator.txt 2>&1 || e=$?
+          grep -E "Result:|failed" validator.txt | tail -5 || true
+          exit $e
+      - name: pluginval (strictness 5, with GUI tests)
+        shell: bash
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+          7z x -y pv.zip > /dev/null
+          ./pluginval.exe --strictness-level 5 --verbose --timeout-ms 300000 --validate "out/$NAME.vst3" > pluginval.txt 2>&1 || true
+          tail -40 pluginval.txt
+          grep -q "SUCCESS" pluginval.txt
+      - name: clap-validator
+        shell: bash
+        run: |
+          curl -sSL -o cv.zip https://github.com/free-audio/clap-validator/releases/download/0.4.1/clap-validator-0.4.1-127-g152b982-windows.zip
+          7z x -y cv.zip > /dev/null
+          e=0; ./clap-validator.exe validate "clap/$NAME.clap" > clap-validator.txt 2>&1 || e=$?
+          tail -25 clap-validator.txt
+          exit $e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "${{ env.NAME }}-validation-logs"
+          path: |
+            pluginval.txt
+            validator.txt
+            clap-validator.txt
+          if-no-files-found: ignore
