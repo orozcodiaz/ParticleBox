@@ -137,7 +137,39 @@ ColdRockProcessor::ParamList ParticleBoxProcessor::createParams()
     pct ("reverse", "Reverse");
     p.push_back (makeFloat ("root", "Root Note", NormalisableRange<float> (24.0f, 96.0f, 1.0f), defaultOf ("root"),
         [] (float v, int) { const int n = roundToInt (v); return String (noteName (n)) + String (n / 12 - 1); },
-        [] (const String& t) { return (float) jlimit (24, 96, roundToInt (numberIn (t))); }));
+        [] (const String& t)
+        {
+            // Accept the displayed note name ("C#1", "Bb2", "C-1") as well as a plain MIDI number, so the text
+            // converts back to the same note it was made from.
+            const auto s = t.trim();
+            static const char letters[] = "CCDDEFFGGAAB";
+            static const int semis[]    = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+            const auto up = s.toUpperCase();
+            int idx = -1;
+            if (up.isNotEmpty())
+                for (int i = 0; i < 12; ++i)
+                    if (up[0] == letters[i] && (i == 0 || i == 2 || i == 4 || i == 5 || i == 7 || i == 9 || i == 11)) { idx = i; break; }
+            if (idx >= 0)
+            {
+                int semi = semis[idx], pos = 1;
+                while (pos < up.length() && (up[pos] == '#' || up[pos] == 'B'))
+                {
+                    // 'B' right after a letter is a flat only if an octave follows or it ends the accidental run;
+                    // the note letter B itself is handled above, so any later 'B' is a flat.
+                    semi += up[pos] == '#' ? 1 : -1;
+                    ++pos;
+                }
+                const auto octText = up.substring (pos).trim();
+                if (octText.isNotEmpty() && (octText.containsOnly ("0123456789-") ))
+                {
+                    const int octave = octText.getIntValue();
+                    return (float) jlimit (24, 96, (octave + 1) * 12 + semi);
+                }
+                if (octText.isEmpty())
+                    return (float) jlimit (24, 96, 60 + semi); // note name without octave: assume octave 4
+            }
+            return (float) jlimit (24, 96, roundToInt (numberIn (s)));
+        } ));
     p.push_back (makeFloat ("detune", "Detune", NormalisableRange<float> (-100.0f, 100.0f, 0.1f), defaultOf ("detune"),
         [] (float v, int) { return (v > 0.05f ? "+" : "") + String (v, 1) + " ct"; }));
     pct ("jitter", "Pitch Jitter");
